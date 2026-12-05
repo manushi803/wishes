@@ -1,6 +1,7 @@
 name = "wishes"
 main = "src/worker.js"
 compatibility_date = "2026-11-01"
+keep_vars = true              # never wipe variables you set in the Cloudflare dashboard
 
 # The site lives on its own subdomain. manushichoksi.com must be on Cloudflare DNS.
 routes = [
