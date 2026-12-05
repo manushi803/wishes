@@ -89,12 +89,19 @@ async function readBody(req) {
 
 /* ---------------- Apps Script bridge ---------------- */
 async function gas(env, action, data = {}) {
-  const res = await fetch(env.APPS_SCRIPT_URL, {
+  // Apps Script answers a POST with a 302 to script.googleusercontent.com, where the result waits.
+  // Follow that hop ourselves as a plain GET (more reliable than automatic redirects).
+  let res = await fetch(env.APPS_SCRIPT_URL, {
     method: 'POST',
     headers: { 'content-type': 'text/plain;charset=utf-8' },
     body: JSON.stringify({ ...data, action, secret: env.APPS_SCRIPT_SECRET }),
-    redirect: 'follow'
+    redirect: 'manual'
   });
+  for (let hop = 0; hop < 4 && res.status >= 300 && res.status < 400; hop++) {
+    const loc = res.headers.get('location');
+    if (!loc) break;
+    res = await fetch(new URL(loc, env.APPS_SCRIPT_URL).toString(), { method: 'GET', redirect: 'manual' });
+  }
   const text = await res.text();
   try { return JSON.parse(text); } catch {
     const t = text.slice(0, 4000);
@@ -103,7 +110,7 @@ async function gas(env, action, data = {}) {
       /Script function not found: doPost/i.test(t) ? 'The deployment runs old code: Deploy → Manage deployments → ✏️ → New version → Deploy' :
       /Authorization is required|authorization/i.test(t) ? 'The script needs permission: in Apps Script run any function (e.g. setup) once and click Allow, then deploy a New version' :
       /not found|404|Sorry, unable to open the file/i.test(t) || res.status === 404 ? 'The /exec URL is wrong or that deployment was deleted' :
-      `Google answered with HTTP ${res.status}, not data`;
+      `Google answered with HTTP ${res.status}, not data. Page said: "${(t.match(/<title>([^<]*)/i)?.[1] || '').trim()} ${t.replace(/<style[\s\S]*?<\/style>|<script[\s\S]*?<\/script>/gi, ' ').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 220)}"`;
     return { ok: false, error: 'backend: ' + why };
   }
 }
