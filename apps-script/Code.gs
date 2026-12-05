@@ -18,6 +18,9 @@
  *   (that keeps the same URL).
  */
 
+// Must match APPS_SCRIPT_SECRET in the website's src/worker.js. Keep it private.
+const API_SECRET = 'c08ac7276c70ff49b7a42a73ba0b2cc51a7d3284b081c4e4';
+
 const NOTES = 'Notes', REPLIES = 'Replies', MAXM = 6;
 const NOTE_HEAD = ['Slug', 'Type', 'Design', 'To', 'From', 'Active']
   .concat(Array.from({ length: MAXM }, (_, i) => 'Message ' + (i + 1)))
@@ -84,7 +87,7 @@ function newSecret_() {
   return s;
 }
 function showSecret() {
-  const s = P_().getProperty('API_SECRET') || newSecret_();
+  const s = API_SECRET || P_().getProperty('API_SECRET') || newSecret_();
   const html = HtmlService.createHtmlOutput(
     `<div style="font:14px/1.5 system-ui,sans-serif;color:#2b1a22">
       <p>Paste this into Cloudflare as <b>APPS_SCRIPT_SECRET</b>:</p>
@@ -119,7 +122,7 @@ function doPost(e) {
   let res;
   try {
     const p = JSON.parse((e && e.postData && e.postData.contents) || '{}');
-    const secret = P_().getProperty('API_SECRET');
+    const secret = API_SECRET || P_().getProperty('API_SECRET');
     res = (!secret || p.secret !== secret) ? { ok: false, error: 'unauthorized' } : route_(p);
   } catch (err) {
     res = { ok: false, error: String((err && err.message) || err) };

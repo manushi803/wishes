@@ -21,7 +21,7 @@
    ------------------------------------------------------------------ */
 const DEFAULTS = {
   APPS_SCRIPT_URL: 'https://script.google.com/macros/s/AKfycbz1lQUSRv9zN7k-qi79__uf4um2edqX5lRBd4z7amu-o1PvC5JaF0CDa_VsCZNWr3qwYA/exec',
-  APPS_SCRIPT_SECRET: 'PASTE_YOUR_SECRET_HERE',   // from the Sheet: 💌 Wishes → Show API secret
+  APPS_SCRIPT_SECRET: 'c08ac7276c70ff49b7a42a73ba0b2cc51a7d3284b081c4e4',   // must match API_SECRET in Code.gs
   ADMIN_PASSWORD: '270707'
 };
 function cfg(env) {

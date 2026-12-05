@@ -34,7 +34,7 @@ async function api(action, data = {}) {
   const r = await fetch('/api/admin/' + action, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(data) });
   if (r.status === 401) { showLogin(); throw new Error('auth'); }
   const d = await r.json().catch(() => ({ ok: false, error: 'bad response' }));
-  if (d.error === 'not-configured') toast('The Worker is missing its secrets (see README).');
+  if (d.error === 'not-configured') toast('The site can’t reach your Sheet. Open /api/health to see why.');
   return d;
 }
 function toast(t) { const el = $('#toast'); el.textContent = t; el.classList.add('show'); clearTimeout(toast.t); toast.t = setTimeout(() => el.classList.remove('show'), 2600); }
