@@ -15,6 +15,21 @@
  *   ADMIN_PASSWORD      the password for /admin
  */
 
+/* ------------------------------------------------------------------
+   SETTINGS. Values saved in Cloudflare (Variables and Secrets) win;
+   if Cloudflare has none, these are used. Keep this repo PRIVATE.
+   ------------------------------------------------------------------ */
+const DEFAULTS = {
+  APPS_SCRIPT_URL: 'https://script.google.com/macros/s/AKfycbz1lQUSRv9zN7k-qi79__uf4um2edqX5lRBd4z7amu-o1PvC5JaF0CDa_VsCZNWr3qwYA/exec',
+  APPS_SCRIPT_SECRET: 'PASTE_YOUR_SECRET_HERE',   // from the Sheet: 💌 Wishes → Show API secret
+  ADMIN_PASSWORD: '270707'
+};
+function cfg(env) {
+  const get = k => { const v = String(env[k] ?? '').trim(); return v || (String(DEFAULTS[k]).startsWith('PASTE_') ? '' : String(DEFAULTS[k]).trim()); };
+  const src = k => String(env[k] ?? '').trim() ? 'Cloudflare' : 'worker.js';
+  return { ASSETS: env.ASSETS, APPS_SCRIPT_URL: get('APPS_SCRIPT_URL'), APPS_SCRIPT_SECRET: get('APPS_SCRIPT_SECRET'), ADMIN_PASSWORD: get('ADMIN_PASSWORD'), src };
+}
+
 const NOTE_PATH = /^\/(sorry|birthday|letter)\/([a-z0-9-]{2,60})\/?$/;
 const SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const ADMIN_ACTIONS = new Set(['list', 'save', 'remove', 'replies', 'reply']);
@@ -23,7 +38,8 @@ const SESSION_DAYS = 14;
 const enc = new TextEncoder();
 
 export default {
-  async fetch(req, env, ctx) {
+  async fetch(req, rawEnv, ctx) {
+    const env = cfg(rawEnv);
     const url = new URL(req.url);
     const p = url.pathname;
     try {
@@ -73,10 +89,10 @@ async function readBody(req) {
 
 /* ---------------- Apps Script bridge ---------------- */
 async function gas(env, action, data = {}) {
-  const res = await fetch(String(env.APPS_SCRIPT_URL).trim(), {
+  const res = await fetch(env.APPS_SCRIPT_URL, {
     method: 'POST',
     headers: { 'content-type': 'text/plain;charset=utf-8' },
-    body: JSON.stringify({ ...data, action, secret: String(env.APPS_SCRIPT_SECRET).trim() }),
+    body: JSON.stringify({ ...data, action, secret: env.APPS_SCRIPT_SECRET }),
     redirect: 'follow'
   });
   const text = await res.text();
@@ -92,9 +108,9 @@ async function api(req, env, ctx, url) {
   if (p === '/api/health') {
     const out = {
       worker: 'running',
-      APPS_SCRIPT_URL: env.APPS_SCRIPT_URL ? (/^https:\/\/script\.google\.com\/macros\/s\/.+\/exec$/.test(env.APPS_SCRIPT_URL.trim()) ? 'set' : 'set, but it should end in /exec') : 'MISSING',
-      APPS_SCRIPT_SECRET: env.APPS_SCRIPT_SECRET ? 'set' : 'MISSING',
-      ADMIN_PASSWORD: env.ADMIN_PASSWORD ? `set (${env.ADMIN_PASSWORD.trim().length} characters)` : 'MISSING'
+      APPS_SCRIPT_URL: env.APPS_SCRIPT_URL ? (/^https:\/\/script\.google\.com\/macros\/s\/.+\/exec$/.test(env.APPS_SCRIPT_URL) ? `set (from ${env.src('APPS_SCRIPT_URL')})` : 'set, but it should end in /exec') : 'MISSING',
+      APPS_SCRIPT_SECRET: env.APPS_SCRIPT_SECRET ? `set (from ${env.src('APPS_SCRIPT_SECRET')})` : 'MISSING: paste it into DEFAULTS in src/worker.js',
+      ADMIN_PASSWORD: env.ADMIN_PASSWORD ? `set (${env.ADMIN_PASSWORD.length} characters, from ${env.src('ADMIN_PASSWORD')})` : 'MISSING'
     };
     if (env.APPS_SCRIPT_URL && env.APPS_SCRIPT_SECRET) {
       try {
@@ -111,7 +127,10 @@ async function api(req, env, ctx, url) {
   if (m === 'POST' && p === '/api/admin/login') {
     const b = await readBody(req);
     if (!env.ADMIN_PASSWORD) return json({ ok: false, error: 'no-password-set' }, 503);
-    if (!(await same(String(b?.password || '').trim(), env.ADMIN_PASSWORD.trim()))) {
+    const rl = await failures(req);
+    if (rl.n >= 8) return json({ ok: false, error: 'locked' }, 429);
+    if (!(await same(String(b?.password || '').trim(), env.ADMIN_PASSWORD))) {
+      await rl.add();
       await new Promise(r => setTimeout(r, 700));
       return json({ ok: false, error: 'wrong' }, 401);
     }
@@ -167,12 +186,20 @@ async function api(req, env, ctx, url) {
 }
 
 /* ---------------- auth helpers ---------------- */
+// 8 wrong passwords from one network → locked out for 15 minutes
+async function failures(req) {
+  const ip = req.headers.get('cf-connecting-ip') || 'local';
+  const key = new Request('https://login-limit.wishes/' + encodeURIComponent(ip));
+  let n = 0;
+  try { const hit = await caches.default.match(key); if (hit) n = Number(await hit.text()) || 0; } catch (e) {}
+  return { n, add: async () => { try { await caches.default.put(key, new Response(String(n + 1), { headers: { 'cache-control': 'max-age=900' } })); } catch (e) {} } };
+}
 async function same(a, b) {
   const [ha, hb] = await Promise.all([a, b].map(s => crypto.subtle.digest('SHA-256', enc.encode(s))));
   return crypto.subtle.timingSafeEqual(ha, hb);
 }
 const hmacKey = env => crypto.subtle.importKey(
-  'raw', enc.encode(`${String(env.ADMIN_PASSWORD).trim()}|${env.APPS_SCRIPT_SECRET || ''}`), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+  'raw', enc.encode(`${env.ADMIN_PASSWORD}|${env.APPS_SCRIPT_SECRET}`), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
 const b64u = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const unb64u = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
 

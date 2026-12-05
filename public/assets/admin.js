@@ -48,6 +48,7 @@ $('#loginForm').onsubmit = async e => {
   if (!r.ok) {
     const d = await r.json().catch(() => ({}));
     $('#loginErr').textContent = d.error === 'wrong' ? 'That’s not it. Try again.'
+      : d.error === 'locked' ? 'Too many tries. Wait 15 minutes.'
       : d.error === 'no-password-set' ? 'ADMIN_PASSWORD isn’t set on the Worker yet.'
       : 'The site isn’t set up yet. Open /api/health to see what’s missing.';
     return;
