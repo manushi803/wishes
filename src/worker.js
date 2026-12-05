@@ -96,7 +96,16 @@ async function gas(env, action, data = {}) {
     redirect: 'follow'
   });
   const text = await res.text();
-  try { return JSON.parse(text); } catch { return { ok: false, error: 'backend' }; }
+  try { return JSON.parse(text); } catch {
+    const t = text.slice(0, 4000);
+    const why =
+      /accounts\.google\.com|ServiceLogin|Sign in/i.test(t) ? 'Google asked for a sign-in: set the deployment to Who has access = "Anyone" (not "Anyone with Google account")' :
+      /Script function not found: doPost/i.test(t) ? 'The deployment runs old code: Deploy → Manage deployments → ✏️ → New version → Deploy' :
+      /Authorization is required|authorization/i.test(t) ? 'The script needs permission: in Apps Script run any function (e.g. setup) once and click Allow, then deploy a New version' :
+      /not found|404|Sorry, unable to open the file/i.test(t) || res.status === 404 ? 'The /exec URL is wrong or that deployment was deleted' :
+      `Google answered with HTTP ${res.status}, not data`;
+    return { ok: false, error: 'backend: ' + why };
+  }
 }
 
 /* ---------------- API ---------------- */
@@ -117,7 +126,8 @@ async function api(req, env, ctx, url) {
         const d = await gas(env, 'ping');
         out.apps_script = d.error === 'unknown action' ? 'connected ✓'
           : d.error === 'unauthorized' ? 'reached, but APPS_SCRIPT_SECRET does not match the sheet (💌 Wishes → Show API secret)'
-          : 'reached, but got an unexpected answer: redeploy the script (Deploy → Manage deployments → New version) and check access is "Anyone"';
+          : String(d.error || 'unexpected answer').startsWith('backend: ') ? 'NOT WORKING: ' + d.error.slice(9)
+          : 'reached, but got an unexpected answer (' + (d.error || '?') + '): deploy a New version of the script';
       } catch (e) { out.apps_script = 'could not reach the script URL'; }
     }
     return json(out);
