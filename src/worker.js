@@ -1,0 +1,178 @@
+/**
+ * wishes.manushichoksi.com — Cloudflare Worker
+ *
+ *   /                         landing page
+ *   /sorry/<slug>             a sorry note
+ *   /birthday/<slug>          a birthday wish
+ *   /letter/<slug>            a letter
+ *   /admin                    your dashboard (password protected)
+ *   /preview                  the viewer, fed live by /admin (no tracking)
+ *   /api/...                  JSON API → proxied to your Google Apps Script
+ *
+ * Secrets (Cloudflare → Worker → Settings → Variables and Secrets):
+ *   APPS_SCRIPT_URL     the Apps Script web-app URL (ends in /exec)
+ *   APPS_SCRIPT_SECRET  the API secret shown by 💌 Wishes → Show API secret
+ *   ADMIN_PASSWORD      the password for /admin
+ */
+
+const NOTE_PATH = /^\/(sorry|birthday|letter)\/([a-z0-9-]{2,60})\/?$/;
+const SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const ADMIN_ACTIONS = new Set(['list', 'save', 'remove', 'replies', 'reply']);
+const COOKIE = 'wishes_admin';
+const SESSION_DAYS = 14;
+const enc = new TextEncoder();
+
+export default {
+  async fetch(req, env, ctx) {
+    const url = new URL(req.url);
+    const p = url.pathname;
+    try {
+      if (p.startsWith('/api/')) return await api(req, env, ctx, url);
+
+      if (p === '/admin' || p === '/admin/')
+        return serve(env, req, '/admin.html', { 'cache-control': 'no-store', 'x-frame-options': 'DENY', 'x-robots-tag': 'noindex, nofollow' });
+
+      if (p === '/preview')
+        return serve(env, req, '/note.html', { 'cache-control': 'no-store', 'x-frame-options': 'SAMEORIGIN', 'x-robots-tag': 'noindex, nofollow' });
+
+      if (NOTE_PATH.test(p))
+        return serve(env, req, '/note.html', { 'x-robots-tag': 'noindex, nofollow', 'referrer-policy': 'no-referrer', 'x-frame-options': 'SAMEORIGIN' });
+
+      if (/^\/(sorry|birthday|letter)\/?$/.test(p)) return Response.redirect(url.origin + '/', 302);
+
+      if (p === '/' || p === '/index.html') return serve(env, req, '/index.html');
+
+      if (/^\/(note|admin)\.html$/.test(p)) return new Response('Not found', { status: 404 });
+      return env.ASSETS.fetch(req);
+    } catch (e) {
+      return json({ ok: false, error: 'server' }, 500);
+    }
+  }
+};
+
+/* ---------------- static files ---------------- */
+async function serve(env, req, path, extra = {}) {
+  const res = await env.ASSETS.fetch(new Request(new URL(path, req.url)));
+  const out = new Response(res.body, res);
+  out.headers.set('x-content-type-options', 'nosniff');
+  for (const [k, v] of Object.entries(extra)) out.headers.set(k, v);
+  return out;
+}
+
+const json = (data, status = 200, extra = {}) =>
+  new Response(JSON.stringify(data), {
+    status,
+    headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...extra }
+  });
+
+async function readBody(req) {
+  const t = await req.text();
+  if (t.length > 40000) return null;
+  try { return JSON.parse(t); } catch { return null; }
+}
+
+/* ---------------- Apps Script bridge ---------------- */
+async function gas(env, action, data = {}) {
+  const res = await fetch(env.APPS_SCRIPT_URL, {
+    method: 'POST',
+    headers: { 'content-type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify({ ...data, action, secret: env.APPS_SCRIPT_SECRET }),
+    redirect: 'follow'
+  });
+  const text = await res.text();
+  try { return JSON.parse(text); } catch { return { ok: false, error: 'backend' }; }
+}
+
+/* ---------------- API ---------------- */
+async function api(req, env, ctx, url) {
+  const p = url.pathname, m = req.method;
+  if (!env.APPS_SCRIPT_URL || !env.APPS_SCRIPT_SECRET) return json({ ok: false, error: 'not-configured' }, 503);
+  let mm;
+
+  // Public: read a note
+  if (m === 'GET' && (mm = p.match(/^\/api\/note\/([a-z0-9-]{2,60})$/))) {
+    const d = await gas(env, 'get', { slug: mm[1] });
+    return d.ok ? json({ ok: true, note: d.note }) : json({ ok: false }, 404);
+  }
+
+  // Public: visit events (open / step / choice / finish / replyseen)
+  if (m === 'POST' && p === '/api/event') {
+    const b = await readBody(req);
+    if (!b || !SLUG.test(String(b.slug || ''))) return json({ ok: false }, 400);
+    if (await isAdmin(req, env)) return json({ ok: true, skipped: 'admin' }); // your own opens never count
+    ctx.waitUntil(gas(env, 'event', {
+      slug: b.slug, ev: String(b.ev || '').slice(0, 20), v: String(b.v || '').slice(0, 100), dev: device(req)
+    }));
+    return json({ ok: true });
+  }
+
+  // Public: they write back to you
+  if (m === 'POST' && p === '/api/message') {
+    const b = await readBody(req);
+    if (!b || !SLUG.test(String(b.slug || ''))) return json({ ok: false }, 400);
+    const text = String(b.text || '').trim().slice(0, 1000);
+    if (!text) return json({ ok: false, error: 'empty' }, 400);
+    return json(await gas(env, 'message', {
+      slug: b.slug, text, contact: String(b.contact || '').trim().slice(0, 150), dev: device(req)
+    }));
+  }
+
+  // Admin auth
+  if (m === 'POST' && p === '/api/admin/login') {
+    const b = await readBody(req);
+    if (!env.ADMIN_PASSWORD || !(await same(String(b?.password || ''), env.ADMIN_PASSWORD))) {
+      await new Promise(r => setTimeout(r, 700));
+      return json({ ok: false, error: 'wrong' }, 401);
+    }
+    const exp = Math.floor(Date.now() / 1000) + SESSION_DAYS * 86400;
+    const tok = `${exp}.${await sign(env, String(exp))}`;
+    return json({ ok: true }, 200, {
+      'set-cookie': `${COOKIE}=${tok}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${SESSION_DAYS * 86400}`
+    });
+  }
+  if (p === '/api/admin/logout')
+    return json({ ok: true }, 200, { 'set-cookie': `${COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0` });
+  if (p === '/api/admin/me') return json({ ok: await isAdmin(req, env) });
+
+  // Admin actions
+  if (m === 'POST' && (mm = p.match(/^\/api\/admin\/([a-z]+)$/)) && ADMIN_ACTIONS.has(mm[1])) {
+    if (!(await isAdmin(req, env))) return json({ ok: false, error: 'unauthorized' }, 401);
+    const b = (await readBody(req)) || {};
+    delete b.secret; delete b.action;
+    return json(await gas(env, mm[1], b));
+  }
+
+  return json({ ok: false, error: 'not-found' }, 404);
+}
+
+/* ---------------- auth helpers ---------------- */
+async function same(a, b) {
+  const [ha, hb] = await Promise.all([a, b].map(s => crypto.subtle.digest('SHA-256', enc.encode(s))));
+  return crypto.subtle.timingSafeEqual(ha, hb);
+}
+const hmacKey = env => crypto.subtle.importKey(
+  'raw', enc.encode(`${env.ADMIN_PASSWORD}|${env.APPS_SCRIPT_SECRET}`), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+const b64u = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const unb64u = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
+
+async function sign(env, data) {
+  return b64u(await crypto.subtle.sign('HMAC', await hmacKey(env), enc.encode(data)));
+}
+async function isAdmin(req, env) {
+  if (!env.ADMIN_PASSWORD) return false;
+  const c = (req.headers.get('cookie') || '').split(/;\s*/).find(x => x.startsWith(COOKIE + '='));
+  if (!c) return false;
+  const [exp, sig] = c.slice(COOKIE.length + 1).split('.');
+  if (!exp || !sig || Number(exp) < Date.now() / 1000) return false;
+  try { return await crypto.subtle.verify('HMAC', await hmacKey(env), unb64u(sig), enc.encode(exp)); }
+  catch { return false; }
+}
+
+function device(req) {
+  const u = req.headers.get('user-agent') || '';
+  const os = /iPhone/.test(u) ? 'iPhone' : /iPad/.test(u) ? 'iPad' : /Android/.test(u) ? 'Android'
+    : /Windows/.test(u) ? 'Windows' : /Mac OS/.test(u) ? 'Mac' : /Linux/.test(u) ? 'Linux' : 'Other';
+  const br = /Instagram/.test(u) ? 'Instagram' : /WhatsApp/.test(u) ? 'WhatsApp' : /FBAN|FBAV/.test(u) ? 'Facebook'
+    : /Edg\//.test(u) ? 'Edge' : /CriOS|Chrome/.test(u) ? 'Chrome' : /FxiOS|Firefox/.test(u) ? 'Firefox' : /Safari/.test(u) ? 'Safari' : '';
+  return os + (br ? ' · ' + br : '');
+}
