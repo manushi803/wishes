@@ -73,10 +73,10 @@ async function readBody(req) {
 
 /* ---------------- Apps Script bridge ---------------- */
 async function gas(env, action, data = {}) {
-  const res = await fetch(env.APPS_SCRIPT_URL, {
+  const res = await fetch(String(env.APPS_SCRIPT_URL).trim(), {
     method: 'POST',
     headers: { 'content-type': 'text/plain;charset=utf-8' },
-    body: JSON.stringify({ ...data, action, secret: env.APPS_SCRIPT_SECRET }),
+    body: JSON.stringify({ ...data, action, secret: String(env.APPS_SCRIPT_SECRET).trim() }),
     redirect: 'follow'
   });
   const text = await res.text();
@@ -86,8 +86,46 @@ async function gas(env, action, data = {}) {
 /* ---------------- API ---------------- */
 async function api(req, env, ctx, url) {
   const p = url.pathname, m = req.method;
-  if (!env.APPS_SCRIPT_URL || !env.APPS_SCRIPT_SECRET) return json({ ok: false, error: 'not-configured' }, 503);
   let mm;
+
+  // Health check: open /api/health in a browser to see what's missing (never shows the values)
+  if (p === '/api/health') {
+    const out = {
+      worker: 'running',
+      APPS_SCRIPT_URL: env.APPS_SCRIPT_URL ? (/^https:\/\/script\.google\.com\/macros\/s\/.+\/exec$/.test(env.APPS_SCRIPT_URL.trim()) ? 'set' : 'set, but it should end in /exec') : 'MISSING',
+      APPS_SCRIPT_SECRET: env.APPS_SCRIPT_SECRET ? 'set' : 'MISSING',
+      ADMIN_PASSWORD: env.ADMIN_PASSWORD ? `set (${env.ADMIN_PASSWORD.trim().length} characters)` : 'MISSING'
+    };
+    if (env.APPS_SCRIPT_URL && env.APPS_SCRIPT_SECRET) {
+      try {
+        const d = await gas(env, 'ping');
+        out.apps_script = d.error === 'unknown action' ? 'connected ✓'
+          : d.error === 'unauthorized' ? 'reached, but APPS_SCRIPT_SECRET does not match the sheet (💌 Wishes → Show API secret)'
+          : 'reached, but got an unexpected answer: redeploy the script (Deploy → Manage deployments → New version) and check access is "Anyone"';
+      } catch (e) { out.apps_script = 'could not reach the script URL'; }
+    }
+    return json(out);
+  }
+
+  // Admin auth (works even before the Apps Script is connected)
+  if (m === 'POST' && p === '/api/admin/login') {
+    const b = await readBody(req);
+    if (!env.ADMIN_PASSWORD) return json({ ok: false, error: 'no-password-set' }, 503);
+    if (!(await same(String(b?.password || '').trim(), env.ADMIN_PASSWORD.trim()))) {
+      await new Promise(r => setTimeout(r, 700));
+      return json({ ok: false, error: 'wrong' }, 401);
+    }
+    const exp = Math.floor(Date.now() / 1000) + SESSION_DAYS * 86400;
+    const tok = `${exp}.${await sign(env, String(exp))}`;
+    return json({ ok: true }, 200, {
+      'set-cookie': `${COOKIE}=${tok}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${SESSION_DAYS * 86400}`
+    });
+  }
+  if (p === '/api/admin/logout')
+    return json({ ok: true }, 200, { 'set-cookie': `${COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0` });
+  if (p === '/api/admin/me') return json({ ok: await isAdmin(req, env) });
+
+  if (!env.APPS_SCRIPT_URL || !env.APPS_SCRIPT_SECRET) return json({ ok: false, error: 'not-configured' }, 503);
 
   // Public: read a note
   if (m === 'GET' && (mm = p.match(/^\/api\/note\/([a-z0-9-]{2,60})$/))) {
@@ -117,23 +155,6 @@ async function api(req, env, ctx, url) {
     }));
   }
 
-  // Admin auth
-  if (m === 'POST' && p === '/api/admin/login') {
-    const b = await readBody(req);
-    if (!env.ADMIN_PASSWORD || !(await same(String(b?.password || ''), env.ADMIN_PASSWORD))) {
-      await new Promise(r => setTimeout(r, 700));
-      return json({ ok: false, error: 'wrong' }, 401);
-    }
-    const exp = Math.floor(Date.now() / 1000) + SESSION_DAYS * 86400;
-    const tok = `${exp}.${await sign(env, String(exp))}`;
-    return json({ ok: true }, 200, {
-      'set-cookie': `${COOKIE}=${tok}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${SESSION_DAYS * 86400}`
-    });
-  }
-  if (p === '/api/admin/logout')
-    return json({ ok: true }, 200, { 'set-cookie': `${COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0` });
-  if (p === '/api/admin/me') return json({ ok: await isAdmin(req, env) });
-
   // Admin actions
   if (m === 'POST' && (mm = p.match(/^\/api\/admin\/([a-z]+)$/)) && ADMIN_ACTIONS.has(mm[1])) {
     if (!(await isAdmin(req, env))) return json({ ok: false, error: 'unauthorized' }, 401);
@@ -151,7 +172,7 @@ async function same(a, b) {
   return crypto.subtle.timingSafeEqual(ha, hb);
 }
 const hmacKey = env => crypto.subtle.importKey(
-  'raw', enc.encode(`${env.ADMIN_PASSWORD}|${env.APPS_SCRIPT_SECRET}`), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+  'raw', enc.encode(`${String(env.ADMIN_PASSWORD).trim()}|${env.APPS_SCRIPT_SECRET || ''}`), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
 const b64u = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const unb64u = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
 

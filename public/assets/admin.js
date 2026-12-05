@@ -45,7 +45,13 @@ $('#loginForm').onsubmit = async e => {
   e.preventDefault();
   $('#loginErr').textContent = '';
   const r = await fetch('/api/admin/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password: $('#pw').value }) });
-  if (!r.ok) { $('#loginErr').textContent = 'That’s not it. Try again.'; return; }
+  if (!r.ok) {
+    const d = await r.json().catch(() => ({}));
+    $('#loginErr').textContent = d.error === 'wrong' ? 'That’s not it. Try again.'
+      : d.error === 'no-password-set' ? 'ADMIN_PASSWORD isn’t set on the Worker yet.'
+      : 'The site isn’t set up yet. Open /api/health to see what’s missing.';
+    return;
+  }
   $('#pw').value = ''; start();
 };
 $('#logout').onclick = async () => { await fetch('/api/admin/logout', { method: 'POST' }); showLogin(); };
